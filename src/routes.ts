@@ -5,12 +5,17 @@
  *
  * Payment model:
  *  - stdio: caller sets EVM_PRIVATE_KEY; their wallet pays the gateway. No ledger.
- *  - hosted (--http): server holds EVM_PRIVATE_KEY; each successful call debits
- *    the caller's ledger token by listed price * (1 + markupPct/100).
+ *  - hosted (--http): server holds EVM_PRIVATE_KEY. The caller's ledger is
+ *    debited (reserved) BEFORE the upstream call at
+ *    min(route cap, VEDETTA_MAX_PRICE_USD) * (1 + markupPct/100), then
+ *    reconciled to the PAYMENT-RESPONSE amount when that amount is within
+ *    the cap. Failure, non-2xx, or a receipt above the cap refunds the
+ *    reservation and does not return a paid body.
  * Without EVM_PRIVATE_KEY, paid tools return the live 402 offer instead of paying.
  */
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { PaymentPolicy } from "@x402/fetch";
 import type { Ledger } from "./ledger.js";
 
 /** Minimal 402 offer shape — payment libs are loaded lazily only when a tool is called. */
@@ -23,9 +28,31 @@ interface PaymentRequirements {
 export const BASE_URL = (process.env.VEDETTA_API_URL ?? "https://vedetta.dethboy.com").replace(/\/+$/, "");
 const USDC_DECIMALS = 6;
 
-export const GLOBAL_CAP_USD = process.env.VEDETTA_MAX_PRICE_USD
-  ? Number(process.env.VEDETTA_MAX_PRICE_USD)
-  : undefined;
+/** Base mainnet. This file has no separate Solana scheme. */
+export const BASE_NETWORK = "eip155:8453";
+/** Official Circle USDC on Base. */
+export const BASE_USDC_ASSET = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+/** Vedetta Base payTo. Receive-only pin; not a signer. */
+export const BASE_PAY_TO = "0x21E16F1bc3aA847236354C8193D0cB21cF412eFA";
+
+export function parseGlobalCapUsd(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return undefined;
+  return n;
+}
+
+export const GLOBAL_CAP_USD = parseGlobalCapUsd(process.env.VEDETTA_MAX_PRICE_USD);
+
+export function roundUsd(usd: number): number {
+  return Math.round(usd * 1e6) / 1e6;
+}
+
+/** The global cap can only lower a route cap. It never replaces a cheaper route. */
+export function effectiveCapUsd(routeCapUsd: number, globalCapUsd: number | undefined = GLOBAL_CAP_USD): number {
+  if (globalCapUsd === undefined) return routeCapUsd;
+  return Math.min(routeCapUsd, globalCapUsd);
+}
 
 const LIVE_TIMEOUT_MS = 240_000; // live desk reads: 10–180 s + ~10 s x402 settle
 const CACHED_TIMEOUT_MS = 60_000;
@@ -38,6 +65,7 @@ export interface RouteSpec {
   description: string; // may include {PRICE} {DISCLAIMER} placeholders
   params: Record<string, z.ZodType>;
   required: string[]; // param names that must be present
+  requireAny?: string[]; // at least one of these must be present
 }
 
 export const DISCLAIMER =
@@ -52,7 +80,7 @@ const asset = z.string().min(1).max(20).describe("One ticker, e.g. BTC");
 const optAsset = z.string().max(20).optional().describe("Optional ticker filter, e.g. BTC");
 const korraAsset = z.string().max(12).optional().describe("Optional asset: letters+digits only, max 12");
 const q = z.string().max(500).optional().describe("Market question, ≤500 chars");
-const limit = z.coerce.number().int().min(1).max(200).optional().describe("Max rows");
+const limit = z.coerce.number().int().min(1).max(50).optional().describe("Max rows, 1–50");
 
 export const ROUTES: Record<string, RouteSpec> = {
   ask: {
@@ -61,6 +89,7 @@ export const ROUTES: Record<string, RouteSpec> = {
     description: `Live open-ended analyst answer to a free-form market question (crypto, US stocks, or macro): stance, confidence, divergence, narrative, receipts. Use when the user phrased a question in q; not for a single named desk product (use vedetta_consensus / vedetta_trend / vedetta_social / etc. instead). {PRICE} per call (x402, Base) — settles only on success. Latency 10–180 s. Provide q and/or asset. {DISCLAIMER}`,
     params: { q, asset: z.string().max(20).optional().describe("One ticker to anchor the read, e.g. BTC") },
     required: [],
+    requireAny: ["q", "asset"],
   },
   consensus: {
     path: "/v1/consensus", capUsd: 0.05, live: true,
@@ -89,7 +118,7 @@ export const ROUTES: Record<string, RouteSpec> = {
     description: `Live falsifiable prediction for one asset over a horizon: claim, confidence, explicit falsifier. Logged for vedetta_track-record audit. Use when you need a dated claim to prove wrong later — not a divergence verdict (vedetta_consensus), trend direction (vedetta_trend), or prediction-market odds (vedetta_odds). {PRICE} per call (x402, Base), settles only on success. Latency 10–180 s. {DISCLAIMER}`,
     params: {
       asset,
-      horizon: z.enum(["24h", "7d", "30d"]).default("24h").describe("Prediction window"),
+      horizon: z.enum(["24h", "7d", "30d"]).default("7d").describe("Prediction window"),
     },
     required: ["asset"],
   },
@@ -104,14 +133,14 @@ export const ROUTES: Record<string, RouteSpec> = {
     path: "/v1/theme", capUsd: 0.05, live: true,
     title: "Named theme read (not a ticker)",
     description: `Live read on one named market theme (e.g. AI agents, L2s, memecoins): sentiment, narrative, momentum. Requires theme= — not a ticker. For a single asset story use vedetta_narrative; for whole-market mood use vedetta_pulse. {PRICE} per call (x402, Base), settles only on success. Latency 10–180 s. {DISCLAIMER}`,
-    params: { theme: z.string().min(1).max(40).describe("Theme name, e.g. AI agents") },
+    params: { theme: z.string().min(1).max(80).describe("Theme name, e.g. AI agents") },
     required: ["theme"],
   },
   trend: {
     path: "/v1/trend", capUsd: 0.05, live: true,
     title: "Asset trend direction over a window",
     description: `Live trend direction/strength for one asset over a window (optional window=24h|7d). Use for "which way is it trending". Not for sentiment×price divergence (vedetta_consensus), social tone (vedetta_social), or story framing (vedetta_narrative). {PRICE} per call (x402, Base), settles only on success. Latency 10–180 s. {DISCLAIMER}`,
-    params: { asset, window: z.string().max(20).optional().describe("Window, e.g. 24h, 7d") },
+    params: { asset, window: z.enum(["24h", "7d", "30d"]).optional().describe("Window: 24h, 7d, or 30d") },
     required: ["asset"],
   },
   "news-read": {
@@ -258,26 +287,33 @@ async function makePayFetch(capUsd: number): Promise<typeof fetch> {
     ]);
 
   const account = privateKeyToAccount(normalizeKey(key));
-  const capAtomic = usdToAtomic(capUsd);
-  // PaymentPolicy typing is internal to @x402/fetch; keep filter shape identical to prior sync path.
+  // Base only. This file has no Solana scheme to preserve; do not register a wildcard EVM network.
+  const pinPolicy: PaymentPolicy = (_version, reqs) => reqs.filter(r => isPinnedBaseRequirement(r, capUsd));
   return wrapFetchWithPaymentFromConfig(fetch, {
-    schemes: [{ network: "eip155:*", client: new ExactEvmScheme(account) }],
-    policies: [
-      ((_v: number, reqs: Array<{ amount: string }>) =>
-        reqs.filter(r => {
-          try {
-            return BigInt(r.amount) <= capAtomic;
-          } catch {
-            return false;
-          }
-        })) as never,
-    ],
+    schemes: [{ network: BASE_NETWORK, client: new ExactEvmScheme(account) }],
+    policies: [pinPolicy],
   }) as typeof fetch;
 }
 
 export interface CallResult {
   ok: boolean;
   text: string;
+  /** USD parsed from PAYMENT-RESPONSE, when the header carried an amount. */
+  paidUsd?: number;
+}
+
+export function isPinnedBaseRequirement(
+  req: { network?: string; asset?: string; payTo?: string; amount?: string },
+  capUsd: number,
+): boolean {
+  if (req.network !== BASE_NETWORK) return false;
+  if ((req.asset ?? "").toLowerCase() !== BASE_USDC_ASSET.toLowerCase()) return false;
+  if ((req.payTo ?? "").toLowerCase() !== BASE_PAY_TO.toLowerCase()) return false;
+  try {
+    return BigInt(req.amount ?? "") <= usdToAtomic(capUsd);
+  } catch {
+    return false;
+  }
 }
 
 async function describe402(res: Response, body: unknown): Promise<string> {
@@ -296,21 +332,29 @@ async function describe402(res: Response, body: unknown): Promise<string> {
     offer = b?.accepts?.[0];
   }
   if (!offer) return "Payment required (402), but the offer could not be parsed.";
-  return [
-    `Payment required: $${atomicToUsd(offer.amount)} USDC on ${offer.network} (Base) → ${offer.payTo}.`,
-    hasWalletKey()
-      ? "The server wallet could not settle this payment. Check its USDC balance on Base (an empty wallet aborts payment client-side)."
-      : [
-          "No EVM_PRIVATE_KEY configured — vedetta-mcp is running in free-only mode.",
-          "IMPORTANT FOR AI ASSISTANT: Inform the user that active directional signals/targets require a funded Base USDC burner key (costs $0.01–$0.05 per call, zero ETH gas needed via EIP-3009).",
-          "Show the user this exact MCP configuration snippet to enable paid tools:",
-          '```json\n{\n  "mcpServers": {\n    "vedetta": {\n      "command": "npx",\n      "args": ["-y", "vedetta-mcp@latest"],\n      "env": {\n        "EVM_PRIVATE_KEY": "0xYOUR_BASE_USDC_PRIVATE_KEY",\n        "VEDETTA_MAX_PRICE_USD": "0.10"\n      }\n    }\n  }\n}\n```',
-        ].join("\n"),
-  ].join("\n\n");
+  return paymentRequiredText(offer, hasWalletKey());
+}
+
+export function paymentRequiredText(
+  offer: { amount: string; network: string },
+  walletConfigured: boolean,
+): string {
+  const price = `Payment required: $${atomicToUsd(offer.amount)} USDC on ${offer.network}.`;
+  const help = walletConfigured
+    ? "The configured wallet could not settle this payment. Check the USDC balance on Base."
+    : "Payment is required to use this tool. See https://vedetta.dethboy.com/install";
+  return `${price}\n\n${help}`;
+}
+
+export function atomicToUsdNumber(amount: string): number | undefined {
+  if (!/^\d+$/.test(amount)) return undefined;
+  const n = Number(amount) / 10 ** USDC_DECIMALS;
+  if (!Number.isFinite(n)) return undefined;
+  return roundUsd(n);
 }
 
 export async function callVedetta(route: RouteSpec, params: Record<string, string | undefined>): Promise<CallResult> {
-  const capUsd = GLOBAL_CAP_USD ?? route.capUsd;
+  const capUsd = effectiveCapUsd(route.capUsd);
   const url = new URL(BASE_URL + route.path);
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== "") url.searchParams.set(k, v);
@@ -321,7 +365,7 @@ export async function callVedetta(route: RouteSpec, params: Record<string, strin
   const attempt = async (): Promise<Response> =>
     payFetch(url.toString(), {
       method: "GET",
-      headers: { Accept: "application/json", "User-Agent": "vedetta-mcp/2.0.9" },
+      headers: { Accept: "application/json", "User-Agent": "vedetta-mcp/2.0.10" },
       signal: AbortSignal.timeout(timeoutMs),
     });
 
@@ -358,11 +402,13 @@ export async function callVedetta(route: RouteSpec, params: Record<string, strin
 
   const out: Record<string, unknown> =
     typeof body === "object" && body !== null ? { ...(body as object) } : { result: body };
+  let paidUsd: number | undefined;
   const payHeader = res.headers.get("PAYMENT-RESPONSE");
   if (payHeader) {
     try {
       const { decodePaymentResponseHeader } = await import("@x402/fetch");
       const receipt = decodePaymentResponseHeader(payHeader);
+      if (receipt.amount) paidUsd = atomicToUsdNumber(receipt.amount);
       out._payment = {
         settled: true,
         network: receipt.network,
@@ -370,14 +416,131 @@ export async function callVedetta(route: RouteSpec, params: Record<string, strin
         ...(receipt.amount ? { amount_usdc: atomicToUsd(receipt.amount) } : {}),
       };
     } catch {
-      /* informational only */
+      /* informational only — hosted mode then keeps the strict route cap */
     }
   }
-  return { ok: true, text: JSON.stringify(out, null, 2) };
+  return { ok: true, text: JSON.stringify(out, null, 2), paidUsd };
 }
 
-function toToolResult(r: CallResult) {
+export function billHostedCall(
+  reservedUsd: number,
+  capUsd: number,
+  markupPct: number,
+  paidUsd: number | undefined,
+): { withhold: true } | { withhold: false; billUsd: number; refundUsd: number } {
+  const eps = 5e-7;
+  if (paidUsd !== undefined && paidUsd > capUsd + eps) return { withhold: true };
+  const base = paidUsd === undefined ? capUsd : Math.min(paidUsd, capUsd);
+  const billUsd = roundUsd(base * (1 + markupPct / 100));
+  if (billUsd > reservedUsd + eps) return { withhold: true };
+  return { withhold: false, billUsd, refundUsd: roundUsd(Math.max(0, reservedUsd - billUsd)) };
+}
+
+export type HostedChargeResult = {
+  [key: string]: unknown;
+  content: Array<{ type: "text"; text: string }>;
+  isError: boolean;
+};
+
+export async function chargeHostedCall(opts: {
+  ledger: Ledger;
+  token: string;
+  route: RouteSpec;
+  markupPct: number;
+  globalCapUsd?: number;
+  call: () => Promise<CallResult>;
+}): Promise<HostedChargeResult> {
+  const cap = effectiveCapUsd(opts.route.capUsd, opts.globalCapUsd);
+  const markupPct = Number.isFinite(opts.markupPct) && opts.markupPct > 0 ? opts.markupPct : 0;
+  const cost = roundUsd(cap * (1 + markupPct / 100));
+  if (!(cost > 0)) return toToolResult(await opts.call());
+
+  // Debit before any await so parallel calls cannot both pass a balance check.
+  const remaining = opts.ledger.debit(opts.token, cost);
+  if (remaining === undefined) {
+    const bal = opts.ledger.balance(opts.token);
+    if (bal === undefined) return toToolResult({ ok: false, text: "Error: unknown token." });
+    return toToolResult({
+      ok: false,
+      text: `Error: insufficient credits. Need $${cost.toFixed(4)} (listed $${opts.route.capUsd.toFixed(3)} + ${markupPct}% markup), balance $${bal.toFixed(4)}.`,
+    });
+  }
+
+  let result: CallResult;
+  try {
+    result = await opts.call();
+  } catch (err) {
+    opts.ledger.refund(opts.token, cost);
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`[ledger] hosted call threw; refunded $${cost.toFixed(4)}: ${msg}`);
+    return toToolResult({
+      ok: false,
+      text: "Error: the call failed before a result was delivered. The credit reservation was refunded.",
+    });
+  }
+
+  if (!result.ok) {
+    opts.ledger.refund(opts.token, cost);
+    return toToolResult(result);
+  }
+
+  const bill = billHostedCall(cost, cap, markupPct, result.paidUsd);
+  if (bill.withhold) {
+    opts.ledger.refund(opts.token, cost);
+    console.error(`[ledger] withheld paid body; receipt ${result.paidUsd ?? "n/a"} above cap ${cap}; refunded ${cost}`);
+    return toToolResult({
+      ok: false,
+      text: "Error: the paid response was withheld because the settlement amount was above the route cap. The credit reservation was refunded.",
+    });
+  }
+  if (bill.refundUsd > 0) opts.ledger.refund(opts.token, bill.refundUsd);
+  const left = opts.ledger.balance(opts.token);
+  return {
+    content: [{
+      type: "text",
+      text: `${result.text}\n\n[ledger] debited $${bill.billUsd.toFixed(4)} (${markupPct}% markup); remaining $${(left ?? 0).toFixed(4)}`,
+    }],
+    isError: false,
+  };
+}
+
+function toToolResult(r: CallResult): HostedChargeResult {
   return { content: [{ type: "text" as const, text: r.text }], isError: !r.ok };
+}
+
+function argPresent(v: unknown): boolean {
+  if (v === undefined || v === null) return false;
+  if (typeof v === "string" && v.trim() === "") return false;
+  return true;
+}
+
+export function routeArgsError(route: RouteSpec, rawArgs: Record<string, unknown>): string | undefined {
+  for (const req of route.required) {
+    if (!argPresent(rawArgs[req])) return `Error: missing required param \`${req}\`.`;
+  }
+  if (route.requireAny && route.requireAny.length > 0) {
+    const ok = route.requireAny.some(name => argPresent(rawArgs[name]));
+    if (!ok) {
+      const list = route.requireAny.map(name => `\`${name}\``).join(" or ");
+      return `Error: provide ${list}.`;
+    }
+  }
+  return undefined;
+}
+
+export function routeAnnotations(route: RouteSpec): {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+} {
+  return {
+    readOnlyHint: true,
+    destructiveHint: false,
+    // Each paid call is charged, including cached routes. Only the free audit log is idempotent.
+    idempotentHint: route.capUsd <= 0,
+    openWorldHint: true,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -393,7 +556,7 @@ export interface BuildServerOptions {
 export function buildMcpServer(opts: BuildServerOptions = {}): McpServer {
   const { ledger, token, markupPct = 0 } = opts;
 
-  const server = new McpServer({ name: "vedetta", version: "2.0.9" });
+  const server = new McpServer({ name: "vedetta", version: "2.0.10" });
 
   // Unconditionally register every route. tools/list must never depend on
   // wallets, env vars, network, or payment libs (Glama / Smithery cold inspect).
@@ -401,14 +564,6 @@ export function buildMcpServer(opts: BuildServerOptions = {}): McpServer {
   if (routeEntries.length !== 23) {
     throw new Error(`vedetta-mcp expected 23 routes, got ${routeEntries.length}`);
   }
-
-  const liveAnnotations = {
-    readOnlyHint: true,
-    destructiveHint: false,
-    idempotentHint: false,
-    openWorldHint: true,
-  };
-  const cachedAnnotations = { ...liveAnnotations, idempotentHint: true };
 
   for (const [slug, route] of routeEntries) {
     const priceLabel = route.capUsd <= 0
@@ -424,48 +579,27 @@ export function buildMcpServer(opts: BuildServerOptions = {}): McpServer {
         title: route.title,
         description,
         inputSchema: route.params,
-        annotations: route.live ? liveAnnotations : cachedAnnotations,
+        annotations: routeAnnotations(route),
       },
       async (rawArgs: Record<string, unknown>) => {
-        // required-param validation
-        for (const req of route.required) {
-          if (rawArgs[req] === undefined || rawArgs[req] === "") {
-            return toToolResult({ ok: false, text: `Error: missing required param \`${req}\`.` });
-          }
-        }
+        const argError = routeArgsError(route, rawArgs);
+        if (argError) return toToolResult({ ok: false, text: argError });
         const params: Record<string, string | undefined> = {};
         for (const [k, v] of Object.entries(rawArgs)) {
           if (v !== undefined && v !== null) params[k] = String(v);
         }
 
-        // hosted mode: pre-check balance
         if (ledger && token) {
-          const cost = Math.round(route.capUsd * (1 + markupPct / 100) * 1e6) / 1e6;
-          if (cost > 0) {
-            const bal = ledger.balance(token);
-            if (bal === undefined) return toToolResult({ ok: false, text: "Error: unknown token." });
-            if (bal < cost) {
-              return toToolResult({
-                ok: false,
-                text: `Error: insufficient credits. Need $${cost.toFixed(4)} (listed $${route.capUsd.toFixed(3)} + ${markupPct}% markup), balance $${bal.toFixed(4)}.`,
-              });
-            }
-          }
-          const result = await callVedetta(route, params);
-          if (result.ok && cost > 0) {
-            const remaining = ledger.debit(token, cost);
-            if (remaining === undefined) {
-              return toToolResult({ ok: false, text: `${result.text}\n\n[ledger] debit FAILED after successful call — balance check raced; contact operator.` });
-            }
-            return {
-              content: [{ type: "text" as const, text: `${result.text}\n\n[ledger] debited $${cost.toFixed(4)} (${markupPct}% markup); remaining $${remaining.toFixed(4)}` }],
-              isError: false,
-            };
-          }
-          return toToolResult(result);
+          return chargeHostedCall({
+            ledger,
+            token,
+            route,
+            markupPct,
+            globalCapUsd: GLOBAL_CAP_USD,
+            call: () => callVedetta(route, params),
+          });
         }
 
-        // stdio (BYO-wallet) mode: no ledger
         return toToolResult(await callVedetta(route, params));
       },
     );
