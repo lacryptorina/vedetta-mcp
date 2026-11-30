@@ -22,8 +22,17 @@
  * and without loading payment libs or making HTTP calls.
  */
 
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { buildMcpServer } from "./routes.js";
+
+/** Hosted markup percent. Unset, blank, or invalid → 0. A set number still overrides. */
+export function resolveMarkupPct(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return 0;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
 
 function parsePort(raw: string | undefined, fallback: number): number {
   const n = Number(raw);
@@ -100,13 +109,13 @@ async function main(): Promise<void> {
       import("./httpServer.js"),
     ]);
     const port = parsePort(process.env.PORT ?? process.env.VEDETTA_PORT, 8310);
-    const markupPct = Number(process.env.VEDETTA_MARKUP_PCT ?? "30");
+    const markupPct = resolveMarkupPct(process.env.VEDETTA_MARKUP_PCT);
     const host = process.env.VEDETTA_HOST || "127.0.0.1";
     await startHttpServer({
       port,
       host,
       ledger: new Ledger(),
-      markupPct: Number.isFinite(markupPct) && markupPct >= 0 ? markupPct : 30,
+      markupPct,
     });
     return;
   }
@@ -121,7 +130,19 @@ async function main(): Promise<void> {
   );
 }
 
-main().catch(err => {
-  console.error("vedetta-mcp fatal:", err);
-  process.exit(1);
-});
+function startedAsCli(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    return false;
+  }
+}
+
+if (startedAsCli()) {
+  main().catch(err => {
+    console.error("vedetta-mcp fatal:", err);
+    process.exit(1);
+  });
+}

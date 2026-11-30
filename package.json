@@ -8,6 +8,7 @@
     "start": "node dist/index.js",
     "start:http": "node dist/index.js --http",
     "ledger": "node dist/index.js ledger",
+    "test": "npm run build && node --test test/*.test.mjs",
     "clean": "rm -rf dist",
     "prepublishOnly": "npm run build",
     "publish:registry": "bash scripts/publish_mcp_registry.sh"
