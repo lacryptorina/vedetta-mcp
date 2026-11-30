@@ -1,6 +1,6 @@
 {
   "name": "vedetta-mcp",
-  "version": "2.0.9",
+  "version": "2.0.10",
   "description": "MCP server for Vedetta — FREE track-record audit log; cached feed/snapshot/history/screener/route/korra calls/news/lean $0.01; 14 live desk routes $0.05 via x402 USDC on Base. Descriptive market analysis only — not financial advice.",
   "main": "dist/index.js",
   "scripts": {

@@ -7,12 +7,12 @@
     "source": "github"
   },
   "websiteUrl": "https://vedetta.dethboy.com",
-  "version": "2.0.9",
+  "version": "2.0.10",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "vedetta-mcp",
-      "version": "2.0.9",
+      "version": "2.0.10",
       "transport": {
         "type": "stdio"
       },
@@ -33,7 +33,7 @@
         },
         {
           "name": "VEDETTA_MAX_PRICE_USD",
-          "description": "Global price-cap override in USD; replaces the per-route listed-price caps",
+          "description": "Optional USD ceiling. The client pays the lower of this and the route's listed price. It never raises a route cap.",
           "isRequired": false,
           "isSecret": false,
           "format": "string"
