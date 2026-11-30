@@ -1,0 +1,29 @@
+Vedetta MCP fixes
+30 November 2026
+
+Package: vedetta-mcp 2.0.10
+Install: https://vedetta.dethboy.com/install
+This note: https://github.com/lacryptorina/vedetta-mcp/blob/cursor/younanix-mcp-f3-f9-4bbb/docs/vedetta-mcp-fixes-20261130.txt
+
+These are the changes buyers and agents get. Listed API prices are unchanged: track-record is free, cached routes are $0.01 USDC, and live desk routes are $0.05 USDC.
+
+Payments stay on Base.
+A paid MCP call pays only on Base (network eip155:8453), only in official Base USDC, and only to Vedetta's published receive address 0x21E16F1bc3aA847236354C8193D0cB21cF412eFA. If you set a global price cap, it can only lower what a tool will pay. It cannot raise a route above that route's listed price.
+
+Hosted credits are reserved first.
+On the hosted MCP server, the credit for a paid call is reserved before the request is sent upstream. If the call fails, times out, or does not return success, that reservation is refunded. You do not receive a paid answer when the charge cannot be completed. If the payment receipt is for less than the reserved cap, the difference is refunded. If a receipt is above the route cap, the answer is withheld and the reservation is refunded.
+
+No extra markup by default.
+Hosted credit charges default to the listed price. There is no built-in percentage added on top. The Vedetta API prices themselves are unchanged.
+
+Clearer payment help.
+When a tool needs payment, the message says that payment is required and links to https://vedetta.dethboy.com/install. It does not include a private-key configuration snippet.
+
+Tool inputs match the catalog.
+History and feed limits are 1 to 50 rows. A prediction defaults to a 7 day horizon. A theme can be up to 80 characters. A trend window is one of 24h, 7d, or 30d. Ask requires a question (q) or an asset. Paid tools are marked as not idempotent, because each successful call can charge again. The free track-record tool stays free.
+
+Sessions.
+An idle hosted session is closed after 30 minutes. Each access token can have at most 8 sessions open at once.
+
+Errors.
+If the hosted server hits an internal error, the client receives a generic error. The details stay in the server log.
