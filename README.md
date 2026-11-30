@@ -1,6 +1,7 @@
 # [vedetta-mcp](https://vedetta.dethboy.com)
 
 [![smithery badge](https://smithery.ai/badge/lacryptorina/vedetta-mcp)](https://smithery.ai/servers/lacryptorina/vedetta-mcp)
+[![lacryptorina/vedetta-mcp MCP server](https://glama.ai/mcp/servers/lacryptorina/vedetta-mcp/badges/score.svg)](https://glama.ai/mcp/servers/lacryptorina/vedetta-mcp)
 
 Pay-per-call market intelligence for MCP clients (Claude, Cursor, Gemini CLI, Cline, and others).
 
