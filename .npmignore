@@ -1,0 +1,8 @@
+*.bak
+*.bak-*
+README.md.bak
+README.md.bak-*
+key.pem
+.env
+.npmrc
+run-with-wallet.sh

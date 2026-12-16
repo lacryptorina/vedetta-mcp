@@ -7,3 +7,7 @@ key.pem
 .DS_Store
 run-with-wallet.sh
 .npmrc
+*.bak
+*.bak-*
+README.md.bak
+README.md.bak-*
